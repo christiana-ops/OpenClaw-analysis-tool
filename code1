@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+# File extensions to scan
+SCAN_EXTENSIONS = {
+    ".go", ".py", ".sh", ".md", ".txt", ".yaml", ".yml", ".json", ".toml",
+    ".env", ".ini", ".conf", ".cfg", ".js", ".ts"
+}
+
+# Skip directories that are usually noisy or not useful
+SKIP_DIRS = {
+    ".git", ".github", "node_modules", "vendor", "__pycache__", ".idea", ".vscode"
+}
+
+# Categories and associated keyword patterns
+CATEGORY_PATTERNS: dict[str, list[re.Pattern[str]]] = {
+    "Authentication": [
+        re.compile(r"\bauth\b", re.IGNORECASE),
+        re.compile(r"\blogin\b", re.IGNORECASE),
+        re.compile(r"\bpassword\b", re.IGNORECASE),
+        re.compile(r"\bmfa\b", re.IGNORECASE),
+        re.compile(r"\brbac\b", re.IGNORECASE),
+        re.compile(r"\bsession\b", re.IGNORECASE),
+        re.compile(r"\btoken\b", re.IGNORECASE),
+        re.compile(r"\boauth\b", re.IGNORECASE),
+    ],
+    "API / Endpoints": [
+        re.compile(r"\bapi\b", re.IGNORECASE),
+        re.compile(r"/api", re.IGNORECASE),
+        re.compile(r"\broute\b", re.IGNORECASE),
+        re.compile(r"\bendpoint\b", re.IGNORECASE),
+        re.compile(r"\bhttp\b", re.IGNORECASE),
+        re.compile(r"\bhttps\b", re.IGNORECASE),
+        re.compile(r"\bhandler\b", re.IGNORECASE),
+    ],
+    "Remote Execution": [
+        re.compile(r"\bexec\b", re.IGNORECASE),
+        re.compile(r"\bcommand\b", re.IGNORECASE),
+        re.compile(r"\bshell\b", re.IGNORECASE),
+        re.compile(r"\bterminal\b", re.IGNORECASE),
+        re.compile(r"\bos/exec\b", re.IGNORECASE),
+        re.compile(r"\bspawn\b", re.IGNORECASE),
+        re.compile(r"\brun\b", re.IGNORECASE),
+        re.compile(r"\bremote\b", re.IGNORECASE),
+        re.compile(r"\bssh\b", re.IGNORECASE),
+    ],
+    "File Management": [
+        re.compile(r"\bfile\b", re.IGNORECASE),
+        re.compile(r"\bfiles\b", re.IGNORECASE),
+        re.compile(r"\bupload\b", re.IGNORECASE),
+        re.compile(r"\bdownload\b", re.IGNORECASE),
+        re.compile(r"\bshared\b", re.IGNORECASE),
+        re.compile(r"\bfolder\b", re.IGNORECASE),
+        re.compile(r"\bpath\b", re.IGNORECASE),
+        re.compile(r"/files", re.IGNORECASE),
+    ],
+    "Key Management": [
+        re.compile(r"\bkey\b", re.IGNORECASE),
+        re.compile(r"\bkeys\b", re.IGNORECASE),
+        re.compile(r"\bsecret\b", re.IGNORECASE),
+        re.compile(r"\bprivate\b", re.IGNORECASE),
+        re.compile(r"\bpublic\b", re.IGNORECASE),
+        re.compile(r"\bcredential\b", re.IGNORECASE),
+        re.compile(r"\bcert\b", re.IGNORECASE),
+    ],
+    "Configuration": [
+        re.compile(r"\bconfig\b", re.IGNORECASE),
+        re.compile(r"\byaml\b", re.IGNORECASE),
+        re.compile(r"\bhelm\b", re.IGNORECASE),
+        re.compile(r"\benv\b", re.IGNORECASE),
+        re.compile(r"\bdebug\b", re.IGNORECASE),
+        re.compile(r"\bsetting\b", re.IGNORECASE),
+    ],
+}
+
+# Some higher-signal "risky" patterns to flag explicitly
+RISKY_PATTERNS: dict[str, re.Pattern[str]] = {
+    "Potential hardcoded secret": re.compile(
+        r"(secret|token|password|api[_-]?key)\s*[:=]\s*[\"']?[A-Za-z0-9_\-\/+=]{6,}",
+        re.IGNORECASE,
+    ),
+    "Potential command execution": re.compile(
+        r"(exec\.Command|os/exec|subprocess|system\(|popen\(|shell=True)",
+        re.IGNORECASE,
+    ),
+    "Potential file endpoint": re.compile(
+        r"(/files|upload|download|shared[_ -]?folder|filebrowser)",
+        re.IGNORECASE,
+    ),
+    "Potential auth endpoint": re.compile(
+        r"(/login|/auth|/token|signin|sign-in|authenticate)",
+        re.IGNORECASE,
+    ),
+    "Potential insecure debug/logging": re.compile(
+        r"\bdebug\b|\bprint\(|\bfmt\.Print|log\.(Print|Printf|Println)",
+        re.IGNORECASE,
+    ),
+}
+
+
+@dataclass
+class Finding:
+    category: str
+    file_path: str
+    line_number: int
+    pattern_type: str
+    matched_text: str
+    line_text: str
+
+
+def should_scan_file(file_path: Path) -> bool:
+    if not file_path.is_file():
+        return False
+    return file_path.suffix.lower() in SCAN_EXTENSIONS or file_path.name.lower() in {
+        "dockerfile", ".env"
+    }
+
+
+def iter_files(root: Path) -> Iterable[Path]:
+    for current_root, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for filename in files:
+            path = Path(current_root) / filename
+            if should_scan_file(path):
+                yield path
+
+
+def safe_read_lines(file_path: Path) -> list[str]:
+    encodings = ("utf-8", "latin-1")
+    for encoding in encodings:
+        try:
+            return file_path.read_text(encoding=encoding, errors="replace").splitlines()
+        except Exception:
+            continue
+    return []
+
+
+def truncate(text: str, max_len: int = 80) -> str:
+    text = text.strip()
+    return text if len(text) <= max_len else text[: max_len - 3] + "..."
+
+
+def scan_file(file_path: Path, repo_root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    rel_path = str(file_path.relative_to(repo_root))
+    lines = safe_read_lines(file_path)
+
+    for i, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        for category, patterns in CATEGORY_PATTERNS.items():
+            for pattern in patterns:
+                match = pattern.search(line)
+                if match:
+                    findings.append(
+                        Finding(
+                            category=category,
+                            file_path=rel_path,
+                            line_number=i,
+                            pattern_type="Keyword",
+                            matched_text=match.group(0),
+                            line_text=truncate(stripped),
+                        )
+                    )
+                    break
+
+        for risk_name, risk_pattern in RISKY_PATTERNS.items():
+            match = risk_pattern.search(line)
+            if match:
+                findings.append(
+                    Finding(
+                        category="High-Signal Risk",
+                        file_path=rel_path,
+                        line_number=i,
+                        pattern_type=risk_name,
+                        matched_text=truncate(match.group(0), 60),
+                        line_text=truncate(stripped),
+                    )
+                )
+
+    return findings
+
+
+def write_txt_report(
+    output_path: Path,
+    repo_root: Path,
+    scanned_files: int,
+    findings: list[Finding],
+) -> None:
+    by_category = Counter(f.category for f in findings)
+    by_file = Counter(f.file_path for f in findings)
+
+    with output_path.open("w", encoding="utf-8") as f:
+        f.write("OpenClaw Security Scanner Report\n")
+        f.write("=" * 40 + "\n\n")
+        f.write(f"Repository: {repo_root}\n")
+        f.write(f"Files scanned: {scanned_files}\n")
+        f.write(f"Total findings: {len(findings)}\n\n")
+
+        f.write("Findings by Category\n")
+        f.write("-" * 22 + "\n")
+        for category, count in by_category.most_common():
+            f.write(f"{category}: {count}\n")
+        f.write("\n")
+
+        f.write("Top Files by Number of Findings\n")
+        f.write("-" * 31 + "\n")
+        for file_path, count in by_file.most_common(15):
+            f.write(f"{count:>3}  {file_path}\n")
+        f.write("\n")
+
+        grouped: dict[str, list[Finding]] = defaultdict(list)
+        for finding in findings:
+            grouped[finding.category].append(finding)
+
+        for category, items in grouped.items():
+            f.write(f"{category}\n")
+            f.write("-" * len(category) + "\n")
+            for item in items[:100]:
+                f.write(
+                    f"[{item.file_path}:{item.line_number}] "
+                    f"{item.pattern_type} | {item.matched_text}\n"
+                )
+                f.write(f"    {item.line_text}\n")
+            f.write("\n")
+
+
+def write_csv_report(output_path: Path, findings: list[Finding]) -> None:
+    with output_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            ["category", "file_path", "line_number", "pattern_type", "matched_text", "line_text"]
+        )
+        for finding in findings:
+            writer.writerow(
+                [
+                    finding.category,
+                    finding.file_path,
+                    finding.line_number,
+                    finding.pattern_type,
+                    finding.matched_text,
+                    finding.line_text,
+                ]
+            )
+
+
+def print_summary(repo_root: Path, scanned_files: int, findings: list[Finding]) -> None:
+    by_category = Counter(f.category for f in findings)
+    by_file = Counter(f.file_path for f in findings)
+
+    print("\nOpenClaw Security Scanner")
+    print("=" * 30)
+    print(f"Repository scanned: {repo_root}")
+    print(f"Files scanned:      {scanned_files}")
+    print(f"Total findings:     {len(findings)}")
+    print("\nFindings by category:")
+    for category, count in by_category.most_common():
+        print(f"  - {category}: {count}")
+
+    print("\nTop files with findings:")
+    for file_path, count in by_file.most_common(10):
+        print(f"  - {file_path}: {count}")
+
+    print("\nSample findings:")
+    for finding in findings[:15]:
+        print(
+            f"  [{finding.category}] {finding.file_path}:{finding.line_number} | "
+            f"{finding.pattern_type} | {finding.matched_text}"
+        )
+        print(f"      {finding.line_text}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Lightweight static scanner for the OpenClaw repository."
+    )
+    parser.add_argument(
+        "repo_path",
+        type=str,
+        help="Path to the local OpenClaw repository root"
+    )
+    parser.add_argument(
+        "--txt",
+        type=str,
+        default="",
+        help="Optional output path for TXT report"
+    )
+    parser.add_argument(
+        "--csv",
+        type=str,
+        default="",
+        help="Optional output path for CSV report"
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    repo_root = Path(args.repo_path).resolve()
+
+    if not repo_root.exists() or not repo_root.is_dir():
+        print(f"Error: repository path does not exist or is not a directory: {repo_root}")
+        return 1
+
+    findings: list[Finding] = []
+    scanned_files = 0
+
+    for file_path in iter_files(repo_root):
+        scanned_files += 1
+        findings.extend(scan_file(file_path, repo_root))
+
+    print_summary(repo_root, scanned_files, findings)
+
+    if args.txt:
+        txt_path = Path(args.txt).resolve()
+        write_txt_report(txt_path, repo_root, scanned_files, findings)
+        print(f"\nTXT report written to: {txt_path}")
+
+    if args.csv:
+        csv_path = Path(args.csv).resolve()
+        write_csv_report(csv_path, findings)
+        print(f"CSV report written to: {csv_path}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
